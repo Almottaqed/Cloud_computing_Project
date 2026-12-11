@@ -1,2 +1,1 @@
-<<<<<<< HEAD
 # Cloud Computing Project
