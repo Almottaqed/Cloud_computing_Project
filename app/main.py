@@ -5,6 +5,7 @@ from datetime import date
 import bcrypt
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
+from datetime import timedelta
 
 
 app = FastAPI()
@@ -21,6 +22,80 @@ class HouseholdIn(BaseModel):
 class HouseholdUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     area_id: int
+
+
+class AidIn(BaseModel):
+    household_id: int
+    aid_type_id: int
+    quantity: int = Field(gt=0)
+    given_by: int                      # TEMPORARY: will come from the login token
+    override_reason: str | None = None
+
+@app.post("/aid", status_code=201)
+def record_aid(a: AidIn):
+    reason = (a.override_reason or "").strip() or None
+    try:
+        with engine.begin() as conn:
+            # Lock this household's row so two simultaneous requests can't both pass the check
+            hh = conn.execute(
+                text("SELECT status FROM households WHERE id = :id FOR UPDATE"),
+                {"id": a.household_id},
+            ).first()
+            if hh is None:
+                raise HTTPException(404, "Household not found")
+            if hh.status != "verified":
+                raise HTTPException(403, "Household is not verified yet")
+
+            at = conn.execute(
+                text("SELECT min_days_between FROM aid_types WHERE id = :id"),
+                {"id": a.aid_type_id},
+            ).first()
+            if at is None:
+                raise HTTPException(404, "Aid type not found")
+
+            giver = conn.execute(
+                text("SELECT id FROM givers WHERE id = :id"), {"id": a.given_by}
+            ).first()
+            if giver is None:
+                raise HTTPException(404, "Giver not found")
+
+            last = conn.execute(
+                text("SELECT MAX(distribution_date) FROM aid_logs "
+                     "WHERE household_id = :h AND aid_type_id = :t "
+                     "AND distribution_date > CURRENT_DATE - :d"),
+                {"h": a.household_id, "t": a.aid_type_id, "d": at.min_days_between},
+            ).scalar()
+
+            if last is not None and reason is None:
+                eligible = last + timedelta(days=at.min_days_between)
+                raise HTTPException(
+                    409,
+                    f"Duplicate: this household received this aid on {last}. "
+                    f"Eligible again on {eligible}. Provide override_reason to override.",
+                )
+
+            new_id = conn.execute(
+                text("INSERT INTO aid_logs (household_id, aid_type_id, quantity, given_by, override_reason) "
+                     "VALUES (:h, :t, :q, :g, :r) RETURNING id"),
+                {"h": a.household_id, "t": a.aid_type_id, "q": a.quantity,
+                 "g": a.given_by, "r": reason if last is not None else None},
+            ).scalar()
+    except IntegrityError:
+        raise HTTPException(409, "Aid of this type was already recorded for this household today")
+    return {"id": new_id, "overridden": last is not None}
+
+@app.get("/households/{household_id}/aid")
+def get_aid_history(household_id: int):
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT l.id, t.name AS aid_type, l.distribution_date, l.quantity, "
+                 "l.override_reason, l.objected_by_household "
+                 "FROM aid_logs l JOIN aid_types t ON t.id = l.aid_type_id "
+                 "WHERE l.household_id = :id ORDER BY l.distribution_date DESC"),
+            {"id": household_id},
+        ).mappings().all()
+    return [dict(r) for r in rows]
+
 
 @app.post("/households", status_code=201)
 def create_household(h: HouseholdIn):
