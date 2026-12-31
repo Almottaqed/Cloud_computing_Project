@@ -1,2 +1,4 @@
 .env
 __pycache__/
+set_password.py
+check_login.py

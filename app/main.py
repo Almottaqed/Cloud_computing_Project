@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from sqlalchemy import text
 from .data_base import engine
 from datetime import date
@@ -6,9 +6,15 @@ import bcrypt
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from datetime import timedelta
+from .auth import router as auth_router, require_giver, require_household_manager, require_own_or_giver, require_own_or_manager
+
 
 
 app = FastAPI()
+app.include_router(auth_router)
+
+class StatusIn(BaseModel):
+    status: str = Field(pattern="^(pending|verified|unverified)$")
 
 
 class HouseholdIn(BaseModel):
@@ -28,11 +34,19 @@ class AidIn(BaseModel):
     household_id: int
     aid_type_id: int
     quantity: int = Field(gt=0)
-    given_by: int                      # TEMPORARY: will come from the login token
     override_reason: str | None = None
 
+@app.put("/households/{household_id}/status")
+def set_status(household_id: int, s: StatusIn, user = Depends(require_household_manager)):
+    with engine.begin() as conn:
+        r = conn.execute(text("UPDATE households SET status = :s WHERE id = :id"),
+                         {"s": s.status, "id": household_id})
+    if r.rowcount == 0:
+        raise HTTPException(404, "Household not found")
+    return {"id": household_id, "status": s.status}
+
 @app.post("/aid", status_code=201)
-def record_aid(a: AidIn):
+def record_aid(a: AidIn, user = Depends(require_giver)):
     reason = (a.override_reason or "").strip() or None
     try:
         with engine.begin() as conn:
@@ -53,12 +67,6 @@ def record_aid(a: AidIn):
             if at is None:
                 raise HTTPException(404, "Aid type not found")
 
-            giver = conn.execute(
-                text("SELECT id FROM givers WHERE id = :id"), {"id": a.given_by}
-            ).first()
-            if giver is None:
-                raise HTTPException(404, "Giver not found")
-
             last = conn.execute(
                 text("SELECT MAX(distribution_date) FROM aid_logs "
                      "WHERE household_id = :h AND aid_type_id = :t "
@@ -66,26 +74,22 @@ def record_aid(a: AidIn):
                 {"h": a.household_id, "t": a.aid_type_id, "d": at.min_days_between},
             ).scalar()
 
-            if last is not None and reason is None:
-                eligible = last + timedelta(days=at.min_days_between)
-                raise HTTPException(
-                    409,
-                    f"Duplicate: this household received this aid on {last}. "
-                    f"Eligible again on {eligible}. Provide override_reason to override.",
-                )
-
+            if last is not None:
+                if reason is None or user["role"] != "org":
+                    eligible = last + timedelta(days=at.min_days_between)
+                    raise HTTPException(409, f"Duplicate: received on {last}. Eligible again on {eligible}."+ (" Only an organization can override." if reason else " Provide override_reason (organizations only)."))
             new_id = conn.execute(
                 text("INSERT INTO aid_logs (household_id, aid_type_id, quantity, given_by, override_reason) "
                      "VALUES (:h, :t, :q, :g, :r) RETURNING id"),
                 {"h": a.household_id, "t": a.aid_type_id, "q": a.quantity,
-                 "g": a.given_by, "r": reason if last is not None else None},
+                 "g": user["id"], "r": reason if last is not None else None},
             ).scalar()
     except IntegrityError:
         raise HTTPException(409, "Aid of this type was already recorded for this household today")
     return {"id": new_id, "overridden": last is not None}
 
 @app.get("/households/{household_id}/aid")
-def get_aid_history(household_id: int):
+def get_aid_history(household_id: int, user = Depends(require_own_or_giver)):
     with engine.connect() as conn:
         rows = conn.execute(
             text("SELECT l.id, t.name AS aid_type, l.distribution_date, l.quantity, "
@@ -98,7 +102,7 @@ def get_aid_history(household_id: int):
 
 
 @app.post("/households", status_code=201)
-def create_household(h: HouseholdIn):
+def create_household(h: HouseholdIn, user = Depends(require_household_manager)):
     pw_hash = bcrypt.hashpw(h.password.encode(), bcrypt.gensalt()).decode()
     try:
         with engine.begin() as conn:   # one transaction: both inserts or neither
@@ -118,7 +122,7 @@ def create_household(h: HouseholdIn):
     return {"id": new_id, "status": "pending"}
 
 @app.put("/households/{household_id}")
-def update_household(household_id: int, h: HouseholdUpdate):
+def update_household(household_id: int, h: HouseholdUpdate, user = Depends(require_household_manager)):
     try:
         with engine.begin() as conn:
             result = conn.execute(
@@ -137,7 +141,7 @@ def update_household(household_id: int, h: HouseholdUpdate):
     return {"id": household_id, "updated": True}
 
 @app.delete("/households/{household_id}", status_code=204)
-def delete_household(household_id: int):
+def delete_household(household_id: int, user = Depends(require_household_manager)):
     with engine.begin() as conn:
         result = conn.execute(text("DELETE FROM households WHERE id = :id"), {"id": household_id})
     if result.rowcount == 0:
@@ -147,7 +151,7 @@ def delete_household(household_id: int):
 
 
 @app.get("/households/{household_id}")
-def get_household(household_id: int):
+def get_household(household_id: int, user = Depends(require_own_or_giver)):
     with engine.connect() as conn:
         row = conn.execute(
             text("SELECT id, id_number, name, area_id, member_count, status "
@@ -159,7 +163,7 @@ def get_household(household_id: int):
     return dict(row)
 
 @app.get("/households/{household_id}/members")
-def get_members(household_id: int):
+def get_members(household_id: int, user = Depends(require_own_or_manager)):
     with engine.connect() as conn:
         rows = conn.execute(
             text("SELECT id, name, birth_date, gender, relationship "
@@ -167,3 +171,7 @@ def get_members(household_id: int):
             {"id": household_id},
         ).mappings().all()
     return [dict(r) for r in rows]
+
+
+from mangum import Mangum
+handler = Mangum(app)
