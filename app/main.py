@@ -174,4 +174,4 @@ def get_members(household_id: int, user = Depends(require_own_or_manager)):
 
 
 from mangum import Mangum
-handler = Mangum(app)
+handler = Mangum(app, lifespan="off")  # for AWS Lambda deployment

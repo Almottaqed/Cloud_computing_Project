@@ -2,3 +2,5 @@
 __pycache__/
 set_password.py
 check_login.py
+/build/
+lambda.zip

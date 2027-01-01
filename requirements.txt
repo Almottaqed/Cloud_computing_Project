@@ -4,9 +4,6 @@ anyio==4.16.0
 bcrypt==5.1.0
 click==8.5.1
 dotenv==0.9.9
-dsai4304-a1-sensor-monitor==0.1.0
-# Editable install with no version control (dsai4304-starter==0.1.0)
--e /home/almottaqed/ros2_ws/build/dsai4304_starter
 fastapi==0.167.0
 h11==0.16.0
 idna==3.22
