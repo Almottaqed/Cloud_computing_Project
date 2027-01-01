@@ -6,12 +6,40 @@ import bcrypt
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from datetime import timedelta
-from .auth import router as auth_router, require_giver, require_household_manager, require_own_or_giver, require_own_or_manager
+from pathlib import Path
+from fastapi.responses import FileResponse
+from .auth import current_user, router as auth_router, require_giver, require_household_manager, require_own_or_giver, require_own_or_manager
 
 
 
 app = FastAPI()
 app.include_router(auth_router)
+
+STATIC = Path(__file__).resolve().parent.parent / "static"
+
+@app.get("/", include_in_schema=False)
+def home():
+    return FileResponse(STATIC / "index.html")
+
+@app.get("/me")
+def me(user=Depends(current_user)):
+    return user
+
+@app.get("/aid-types")
+def list_aid_types(user=Depends(current_user)):
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT id, name, min_days_between FROM aid_types ORDER BY id")).mappings().all()
+    return [dict(r) for r in rows]
+
+@app.get("/lookup")
+def lookup(id_number: str, user=Depends(require_giver)):
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT id FROM households WHERE id_number = :n"), {"n": id_number}).first()
+    if row is None:
+        raise HTTPException(404, "Household not found")
+    return {"id": row.id}
+
+
 
 class StatusIn(BaseModel):
     status: str = Field(pattern="^(pending|verified|unverified)$")

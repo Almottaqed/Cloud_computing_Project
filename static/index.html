@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aid Tracker</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f4f4f2;color:#222}
+main{max-width:480px;margin:0 auto;padding:12px}
+.card{background:#fff;border-radius:10px;padding:14px;margin:10px 0;box-shadow:0 1px 3px #0002}
+input,select,button{width:100%;padding:12px;margin:6px 0;font-size:16px;box-sizing:border-box}
+button{background:#1d6f42;color:#fff;border:0;border-radius:8px}
+.err{color:#b00020}.ok{color:#1d6f42}.small{font-size:13px;color:#666}
+</style></head><body><main>
+<h2>Aid Tracker</h2>
+<p id="msg"></p>
+
+<div id="login" class="card">
+  <select id="kind">
+    <option value="giver">Organization / Volunteer</option>
+    <option value="household">Household</option>
+  </select>
+  <input id="u" placeholder="Username / ID number" autocomplete="username">
+  <input id="p" type="password" placeholder="Password" autocomplete="current-password">
+  <button onclick="login()">Log in</button>
+</div>
+
+<div id="app" hidden>
+  <p class="small" id="who"></p>
+  <div id="giver" class="card" hidden>
+    <input id="idn" placeholder="Household ID number" inputmode="numeric">
+    <button onclick="find()">Find household</button>
+  </div>
+  <div id="info" class="card" hidden></div>
+  <div id="record" class="card" hidden>
+    <b>Record aid</b>
+    <select id="type"></select>
+    <input id="qty" type="number" min="1" value="1">
+    <input id="reason" placeholder="Override reason (organizations only, if duplicate)">
+    <button onclick="record()">Record aid</button>
+  </div>
+  <button onclick="logout()" style="background:#666">Log out</button>
+</div>
+
+<script>
+let token = null, role = null, hid = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function say(t, cls){ const m = $('msg'); m.className = cls || ''; m.textContent = t || ''; }
+
+async function api(path, method = 'GET', body){
+  const headers = {'Content-Type': 'application/json'};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const r = await fetch(path, {method, headers, body: body ? JSON.stringify(body) : undefined});
+  let data = null; try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(data && typeof data.detail === 'string' ? data.detail : 'Error ' + r.status);
+  return data;
+}
+
+async function login(){
+  try {
+    const d = await api('/login/' + $('kind').value, 'POST', {username: $('u').value.trim(), password: $('p').value});
+    token = d.access_token; role = d.role; $('p').value = '';
+    const me = await api('/me');
+    $('login').hidden = true; $('app').hidden = false;
+    $('who').textContent = 'Logged in as: ' + role;
+    say('');
+    if (me.kind === 'household') { hid = me.id; await show(hid); }
+    else { $('giver').hidden = false; await loadTypes(); }
+  } catch (e) { say(e.message, 'err'); }
+}
+
+async function loadTypes(){
+  const t = await api('/aid-types');
+  $('type').innerHTML = t.map(x => `<option value="${x.id}">${esc(x.name)} (every ${x.min_days_between} days)</option>`).join('');
+}
+
+async function find(){
+  try {
+    const d = await api('/lookup?id_number=' + encodeURIComponent($('idn').value.trim()));
+    hid = d.id; await show(hid); say('');
+  } catch (e) { say(e.message, 'err'); }
+}
+
+async function show(id){
+  const [h, aid] = await Promise.all([api('/households/' + id), api('/households/' + id + '/aid')]);
+  $('info').hidden = false;
+  $('info').innerHTML = `<b>${esc(h.name)}</b><br>Status: ${esc(h.status)}<br>Members: ${h.member_count}<h4>Aid history</h4>` +
+    (aid.length ? '<ul>' + aid.map(a => `<li>${esc(a.distribution_date)} - ${esc(a.aid_type)} x ${a.quantity}${a.override_reason ? ' (override)' : ''}</li>`).join('') + '</ul>'
+                : '<p class="small">No aid recorded.</p>');
+  if (role === 'org' || role === 'volunteer') $('record').hidden = false;
+}
+
+async function record(){
+  try {
+    const reason = $('reason').value.trim();
+    await api('/aid', 'POST', {household_id: hid, aid_type_id: +$('type').value, quantity: +$('qty').value, override_reason: reason || null});
+    say('Aid recorded.', 'ok'); $('reason').value = ''; await show(hid);
+  } catch (e) { say(e.message, 'err'); }
+}
+
+function logout(){ token = null; location.reload(); }
+</script></main></body></html>
